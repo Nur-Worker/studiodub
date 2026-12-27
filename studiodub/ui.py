@@ -1095,14 +1095,15 @@ with gr.Blocks(**_blocks_kw) as demo:
                     value=_initial_voices[0] if _initial_voices else None,
                 )
                 asr_mode_dd = gr.Dropdown(
-                    label="5. Speech Detection Engine (Groq cloud first, local Whisper large-v3 fallback)",
+                    label="5. Speech Detection Engine (runs on your Kaggle GPU — no API limit)",
                     choices=[
-                        "Groq Whisper Large-v3 + Gemini Verify (Fast Cloud — Default)",
-                        "Hybrid: Local Whisper Large-v3 + Gemini Audio/Keyframe Verify (Best Accuracy)",
-                        "Offline Whisper Large-v3 Only (Zero API)",
-                        "Gemini Direct Audio (30s Chunks)",
+                        "Bangla Whisper Medium (local T4) + Gemini Verify — Default",
+                        "Whisper large-v3 (local T4) + Gemini Verify",
+                        "Whisper large-v3 only (local, zero API)",
+                        "Groq Whisper large-v3 (cloud, 10 requests/min limit)",
+                        "Gemini Direct Audio (30s chunks)",
                     ],
-                    value="Groq Whisper Large-v3 + Gemini Verify (Fast Cloud — Default)",
+                    value="Bangla Whisper Medium (local T4) + Gemini Verify — Default",
                 )
 
         with gr.Accordion("⚙️ Advanced Options (Custom Vocabulary, Reference Audio, Style)", open=False):
@@ -1416,31 +1417,44 @@ with gr.Blocks(**_blocks_kw) as demo:
 
             # Layer 1 ASR
             notes = [f"🎤 **Voice:** {v_note}"]
-            if "Hybrid" in asr_mode:
-                w_size = "large-v3"
-                yield _stay_update(f"⏳ **[3/5]** Running local **faster-whisper `{w_size}`** (PyAV-safe numpy mode)...")
-                progress(0.22, desc=f"Running local faster-whisper {w_size}...")
-                segs, w_msg = transcribe_offline_whisper(wav_path, model_size=w_size, source_lang=src_lang, custom_vocab=vocab_list)
-                notes.append(w_msg)
-                # Layer 2 + 3 Gemini Multimodal Audio + Keyframe Verify
-                if SETTINGS_MGR.get("gemini_api_key"):
-                    yield _stay_update(f"⏳ **[3/5]** Whisper done (`{len(segs)} lines`). Checking tool/brand names with **Gemini + keyframes**...")
-                    try:
-                        segs, v_msg = GEMINI_MGR.verify_segments_with_audio_and_keyframes(
-                            segs, wav_path, media_path, src_lang, vocab_list,
-                            chunk_sec=chunk_s, keyframe_count=kf_n, timeout_sec=45.0,
-                            progress_cb=lambda p, d: progress(0.45 + 0.25 * p, desc=d),
-                        )
-                        notes.append(v_msg)
-                    except Exception as ve:
-                        notes.append(f"⚠️ Gemini verify skipped ({str(ve)[:90]}) — kept Whisper transcript.")
-                else:
+            def _gemini_fix_names(tag: str):
+                """Layer 2 + 3: Gemini audio + keyframe check of the transcript."""
+                if not SETTINGS_MGR.get("gemini_api_key"):
                     notes.append("ℹ️ Add Gemini API key in Settings to enable Keyframe Brand Verification.")
-            elif "Offline Whisper" in asr_mode:
-                yield _stay_update("⏳ **[3/5]** Running offline **faster-whisper `large-v3`**...")
-                progress(0.25, desc="Running offline faster-whisper large-v3...")
+                    return segs
+                yield_msg = _stay_update(f"⏳ **[3/5]** {tag} done (`{len(segs)} lines`). Checking tool/brand names with **Gemini + keyframes**...")
+                yield yield_msg
+                try:
+                    segs2, v_msg = GEMINI_MGR.verify_segments_with_audio_and_keyframes(
+                        segs, wav_path, media_path, src_lang, vocab_list,
+                        chunk_sec=chunk_s, keyframe_count=kf_n, timeout_sec=45.0,
+                        progress_cb=lambda p, d: progress(0.45 + 0.25 * p, desc=d),
+                    )
+                    notes.append(v_msg)
+                    return segs2
+                except Exception as ve:
+                    notes.append(f"⚠️ Gemini verify skipped ({str(ve)[:90]}) — kept the local transcript.")
+                    return segs
+
+            if asr_mode.startswith("Bangla Whisper"):
+                # DEFAULT: fine-tuned Bangla Whisper medium on the local T4. No API limit.
+                yield _stay_update("⏳ **[3/5]** Bangla Whisper medium is listening on the local GPU (first run downloads ~1.5 GB)...")
+                progress(0.22, desc="Bangla fine-tuned Whisper medium on the local GPU...")
+                segs, w_msg = transcribe_bangla_first(wav_path, source_lang=src_lang, custom_vocab=vocab_list)
+                notes.append(w_msg)
+                yield _stay_update(f"⏳ **[3/5]** Bangla model done (`{len(segs)} lines`)...")
+                segs = yield from _gemini_fix_names("Bangla model")
+            elif "only" in asr_mode.lower():
+                yield _stay_update("⏳ **[3/5]** Running local **faster-whisper `large-v3`** (zero API)...")
+                progress(0.25, desc="Running local faster-whisper large-v3...")
                 segs, w_msg = transcribe_offline_whisper(wav_path, model_size="large-v3", source_lang=src_lang, custom_vocab=vocab_list)
                 notes.append(w_msg)
+            elif asr_mode.startswith("Whisper large-v3"):
+                yield _stay_update("⏳ **[3/5]** Running local **faster-whisper `large-v3`**...")
+                progress(0.22, desc="Running local faster-whisper large-v3...")
+                segs, w_msg = transcribe_offline_whisper(wav_path, model_size="large-v3", source_lang=src_lang, custom_vocab=vocab_list)
+                notes.append(w_msg)
+                segs = yield from _gemini_fix_names("Whisper")
             elif "Groq" in asr_mode:
                 segs = None
                 _groq_key = (SETTINGS_MGR.get("groq_api_key", "") or DEFAULT_GROQ_API_KEY or "").strip()

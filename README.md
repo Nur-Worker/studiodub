@@ -47,13 +47,19 @@ add a `GITHUB_TOKEN` secret in Kaggle (a GitHub token with read access).
 
 ## Speech engine order
 
-1. **Groq Whisper `large-v3`** (default, fast cloud).
-2. If Groq fails for any reason, **local faster-whisper `large-v3`** takes over.
-3. Optional Gemini audio + keyframe check after that.
+1. **Bangla Whisper medium** — default. Local GPU, no API, no request limit.
+   Model: `OmiKhan/bangla-asr-whisper-medium-ct2` (Apache-2.0). It is a Whisper-medium
+   fine-tuned on ~300 h of Bangla media speech, Kathbath, Common Voice and FLEURS.
+   Its card reports about 11–12 % WER on Bangla test sets. Runs on one T4 in float16.
+   If it fails, the app falls back to Whisper `large-v3` by itself.
+2. **Whisper `large-v3`** — local GPU, for other languages or as a second opinion.
+3. **Groq** — still there, but off by default: its free tier allows only ~10 requests
+   per minute, so a long video needs many waits.
+4. Optional Gemini audio + keyframe check after that, and the final timing check.
 
-The light `large-v3-turbo` model is removed on purpose. Only the heavy model is used.
+The light `large-v3-turbo` model is removed on purpose. Only heavy models are used.
 Speech detection runs with a lower voice gate and longer padding, so soft speech in
-laptop/phone recordings is kept.
+laptop/phone recordings is kept. Both GPUs stay free for the dubbing voice model.
 
 ## Final double check
 

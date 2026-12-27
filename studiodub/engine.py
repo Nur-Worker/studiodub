@@ -1320,7 +1320,8 @@ def transcribe_offline_whisper(
     # the CUDA crash (e.g. missing libcublas.so.12 / libcudnn) happens INSIDE generator iteration!
     attempts: List[Tuple[str, str]] = []
     if torch.cuda.is_available():
-        attempts.extend([("cuda", "int8_float16"), ("cuda", "float16")])
+        # SPEED: float16 first. It is faster than int8_float16 on T4 and keeps accuracy.
+        attempts.extend([("cuda", "float16"), ("cuda", "int8_float16")])
     attempts.append(("cpu", "int8"))
 
     raw_segs = None
@@ -1405,13 +1406,51 @@ def transcribe_offline_whisper(
             "version": 1,
             "clip_path": "",
             "dub_duration": 0.0,
-            "generated_by_model": f"faster-whisper-{model_size}",
+            "generated_by_model": f"faster-whisper-{str(model_size).split('/')[-1]}",
         })
     if "clean_and_normalize_segments" in globals():
         segments = clean_and_normalize_segments(segments, max_seg_sec=12.0)
     flush_gpu_memory()
     fb_note = f" (after CUDA fallback: `{cuda_notes[0]}`)" if (used_hw.startswith("cpu") and cuda_notes) else ""
-    return segments, f"✅ Whisper **`{model_size}`** transcribed **{len(segments)} lines** on **`{used_hw}`**{fb_note}."
+    return segments, f"✅ Whisper **`{str(model_size).split('/')[-1]}`** transcribed **{len(segments)} lines** on **`{used_hw}`**{fb_note}."
+
+
+# ============================================================
+# BANGLA-FIRST SPEECH DETECTION (local Kaggle GPU, no API limit)
+# Model: OmiKhan/bangla-asr-whisper-medium-ct2  (Apache-2.0)
+# A Whisper-medium fine-tuned on ~300 h of Bangla (media speech, Kathbath,
+# Common Voice, FLEURS). Published WER ~11-12 on Bangla test sets. Runs on one T4.
+# The CTranslate2 build works with faster-whisper, so word timestamps still work.
+# ============================================================
+BANGLA_ASR_MODEL = "OmiKhan/bangla-asr-whisper-medium-ct2"
+BANGLA_ASR_FALLBACK_MODEL = "large-v3"
+
+
+def transcribe_bangla_first(
+    audio_path: str,
+    source_lang: str = "Bengali (Bangla)",
+    custom_vocab: Optional[List[str]] = None,
+) -> Tuple[list, str]:
+    """Bangla fine-tuned model first (local GPU). Falls back to Whisper large-v3."""
+    lang = (source_lang or "").lower()
+    is_bangla = ("beng" in lang) or ("bangla" in lang)
+    if is_bangla:
+        try:
+            segs, msg = transcribe_offline_whisper(
+                audio_path, model_size=BANGLA_ASR_MODEL, source_lang=source_lang, custom_vocab=custom_vocab
+            )
+            if segs:
+                return segs, msg + " · Bangla fine-tuned model, local GPU, no API limit."
+            print("⚠️ Bangla ASR model returned no lines; trying Whisper large-v3.")
+        except Exception as e:
+            print(f"⚠️ Bangla ASR model failed ({str(e)[:160]}); trying Whisper large-v3.")
+    segs, msg = transcribe_offline_whisper(
+        audio_path, model_size=BANGLA_ASR_FALLBACK_MODEL, source_lang=source_lang, custom_vocab=custom_vocab
+    )
+    extra = "" if is_bangla else " (source is not Bangla — Whisper large-v3 was used)"
+    if is_bangla:
+        extra = " (Bangla model failed — used Whisper large-v3)"
+    return segs, msg + extra
 
 
 # ============================================================
