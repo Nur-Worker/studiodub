@@ -1341,7 +1341,14 @@ def transcribe_offline_whisper(
                 repetition_penalty=1.2,
                 no_repeat_ngram_size=3,
                 vad_filter=True,
-                vad_parameters=dict(min_silence_duration_ms=500, speech_pad_ms=120),
+                # SPEECH DETECTION BOOST: laptop/phone recordings have soft speech and
+                # room noise. A lower gate plus longer padding keeps quiet words.
+                vad_parameters=dict(
+                    threshold=0.30,
+                    min_speech_duration_ms=100,
+                    min_silence_duration_ms=350,
+                    speech_pad_ms=260,
+                ),
                 beam_size=5,
             )
             # Materialize INSIDE try/except so lazy CUDA/cuBLAS/cuDNN errors trigger clean fallback!
@@ -1605,6 +1612,95 @@ def render_final_exports(
         final_mp4 = mp4_path
 
     return {"mp4": final_mp4, "wav": master_wav, "mp3": master_mp3, "srt": srt_path}
+
+
+def audit_final_render(
+    master_audio_path: str,
+    segments: list,
+    target_lang: str = "English",
+    min_similarity: float = 0.42,
+    max_drift_sec: float = 0.60,
+) -> Dict[str, Any]:
+    """FINAL DOUBLE CHECK (check 1 of 2).
+
+    Listen to the rendered mix with local faster-whisper large-v3 and compare every
+    expected line with what is really audible at that time. Returns a report and a
+    small list of start-time nudges that the caller may apply once.
+    """
+    import difflib
+
+    if not master_audio_path or not os.path.exists(master_audio_path):
+        return {"ok": None, "items": [], "fixes": [], "md": "⚠️ Final check skipped: rendered audio not found."}
+
+    try:
+        heard, w_msg = transcribe_offline_whisper(
+            master_audio_path, model_size="large-v3", source_lang=target_lang, custom_vocab=None
+        )
+    except Exception as exc:
+        return {"ok": None, "items": [], "fixes": [], "md": f"⚠️ Final Whisper check could not run: {str(exc)[:140]}"}
+
+    def _norm(text: str) -> str:
+        return " ".join(re.sub(r"[^\w\s]", " ", (text or "").lower()).split())
+
+    items: List[Dict[str, Any]] = []
+    fixes: List[Dict[str, Any]] = []
+    bad = 0
+    for seg in sorted(segments, key=lambda s: float(s.get("start", 0.0))):
+        if not seg.get("clip_path") or not os.path.exists(str(seg.get("clip_path"))):
+            continue
+        exp_txt = (seg.get("translated") or seg.get("bangla") or "").strip()
+        if not exp_txt:
+            continue
+        s_start = float(seg.get("start", 0.0))
+        s_dur = float(seg.get("dub_duration", 0.0) or seg.get("duration", 1.0))
+        s_end = s_start + max(0.3, s_dur)
+        win_s, win_e = max(0.0, s_start - 0.15), s_end + 0.25
+        hits = [h for h in heard if float(h.get("end", 0.0)) > win_s and float(h.get("start", 0.0)) < win_e]
+        heard_txt = " ".join(str(h.get("bangla", "")).strip() for h in hits).strip()
+        sim = 0.0
+        if heard_txt:
+            sim = round(difflib.SequenceMatcher(None, _norm(exp_txt), _norm(heard_txt)).ratio(), 3)
+        drift = round(min(float(h.get("start", 0.0)) for h in hits) - s_start, 3) if hits else None
+
+        problem = ""
+        if not heard_txt or sim < 0.25:
+            problem = "voice not heard in this slot"
+        elif sim < min_similarity:
+            problem = "heard words do not match the script"
+        elif drift is not None and abs(drift) > max_drift_sec:
+            problem = f"voice starts {drift:+.2f}s off the timeline"
+
+        items.append({
+            "id": int(seg.get("id", 0) or 0),
+            "start": round(s_start, 2),
+            "expected": exp_txt[:160],
+            "heard": heard_txt[:160],
+            "similarity": sim,
+            "drift_sec": drift,
+            "problem": problem,
+        })
+        if problem:
+            bad += 1
+            if drift is not None and problem.startswith("voice starts"):
+                fixes.append({
+                    "id": int(seg.get("id", 0) or 0),
+                    "new_start": round(max(0.0, s_start - drift), 3),
+                })
+
+    total = len(items)
+    ok = (bad == 0) if total else None
+    if total == 0:
+        md = "⚠️ Final check: no audible dubbed clips found to measure."
+    elif ok:
+        md = f"✅ Final Whisper check: **{total}/{total}** lines heard where they should be (no timing or word errors)."
+    else:
+        md = f"⚠️ Final Whisper check: **{total - bad}/{total}** lines clean, **{bad}** need attention."
+    if bad:
+        worst = [i for i in items if i["problem"]][:5]
+        md += "\n" + "\n".join(
+            f"   • line {i['id']} @ {i['start']:.2f}s — {i['problem']} (match {int(i['similarity'] * 100)}%)" for i in worst
+        )
+    return {"ok": ok, "items": items, "fixes": fixes, "md": md}
 
 
 def export_bundle_as_zip(source_media_path: str, segments: list, project_name: str = "StudioDub_Project") -> str:

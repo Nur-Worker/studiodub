@@ -1012,6 +1012,61 @@ class GeminiSmartClient:
         return segments, summary
 
 
+    # ------------------------------------------------------------
+    # FINAL TIMING REVIEW (check 2 of 2) — Gemini reads the Whisper audit report
+    # ------------------------------------------------------------
+    def review_dub_timing(
+        self,
+        audit_items: List[Dict[str, Any]],
+        target_lang: str = "English",
+        timeout_sec: float = 60.0,
+    ) -> Tuple[Optional[bool], str]:
+        if not audit_items:
+            return None, "No timing report to review."
+        self.ensure_ready()
+        # Keep the prompt small: only lines that the Whisper check flagged, plus a few clean ones.
+        flagged = [i for i in audit_items if i.get("problem")]
+        sample = [i for i in audit_items if not i.get("problem")][:5]
+        payload = flagged[:25] + sample
+        prompt = (
+            f"You are the quality checker of an automated dubbing pipeline. Target language: {target_lang}.\n"
+            "A local Whisper large-v3 pass listened to the final dubbed mix. Each item compares the scripted line "
+            "with the words actually heard at that time on the timeline.\n"
+            "Decide if the dub is safe to publish, or if a line needs a timing fix.\n"
+            "RULES:\n"
+            "1. A line is fine when the heard words clearly match the script, even with small spelling differences.\n"
+            "2. A line needs a timing fix only if the voice is missing, cut off, or far from its slot (more than 0.6s).\n"
+            "3. Never ask to change the meaning of a line. Only timing.\n"
+            'Return ONLY JSON: {"ok": true/false, "issues": [{"id": 3, "problem": "..."}], "summary": "one sentence"}\n\n'
+            f"INPUT JSON:\n{json.dumps(payload, ensure_ascii=False)}"
+        )
+        last_err = ""
+        for mid in self.get_active_ordered_models():
+            t0 = time.time()
+            try:
+                def _call():
+                    return self.client.models.generate_content(
+                        model=mid,
+                        contents=prompt,
+                        config=types.GenerateContentConfig(response_mime_type="application/json"),
+                    )
+                resp = _run_with_hard_timeout(_call, timeout_sec=timeout_sec)
+                raw = re.sub(r"^```(?:json)?|```$", "", (getattr(resp, "text", "") or "").strip(), flags=re.MULTILINE).strip()
+                data = json.loads(raw)
+                ok = bool(data.get("ok", False))
+                issues = data.get("issues") or []
+                summary = str(data.get("summary") or "").strip()
+                self._record_result(mid, True, latency_sec=time.time() - t0)
+                lines = [f"✅ Gemini final review: {summary or 'no problems found'}"] if ok else [f"⚠️ Gemini final review: {summary or 'fixes suggested'}"]
+                for it in issues[:6]:
+                    lines.append(f"   • line {it.get('id')} — {str(it.get('problem'))[:120]}")
+                return ok, "\n".join(lines) + f"  _(model: `{mid}`)_"
+            except Exception as e:
+                self._record_result(mid, False, latency_sec=time.time() - t0, err_kind=_classify_api_error(str(e)), err_msg=str(e))
+                last_err = f"{mid}: {str(e)[:100]}"
+        return None, f"⚠️ Gemini final review skipped ({last_err[:120]}) — the Whisper check above is the result to trust."
+
+
 # ============================================================
 # GROQ WHISPER ENGINE (FIXED HTTP 403/1010 USER-AGENT + CHUNKING + FALLBACK)
 # ============================================================
@@ -1117,7 +1172,9 @@ def transcribe_groq_whisper_backup(audio_path: str, source_lang: str, custom_voc
     os.makedirs(tmp_dir, exist_ok=True)
     segments: List[Dict[str, Any]] = []
     used_models = set()
-    groq_models = ["whisper-large-v3", "whisper-large-v3-turbo"]
+    # Heavy model only. The light turbo model was removed on purpose: slower but safer
+    # recognition on noisy laptop/phone recordings.
+    groq_models = ["whisper-large-v3"]
 
     for ci in range(n_chunks):
         c_start = ci * chunk_sec

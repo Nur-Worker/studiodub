@@ -1095,15 +1095,14 @@ with gr.Blocks(**_blocks_kw) as demo:
                     value=_initial_voices[0] if _initial_voices else None,
                 )
                 asr_mode_dd = gr.Dropdown(
-                    label="5. Speech Detection Engine",
+                    label="5. Speech Detection Engine (Groq cloud first, local Whisper large-v3 fallback)",
                     choices=[
+                        "Groq Whisper Large-v3 + Gemini Verify (Fast Cloud — Default)",
                         "Hybrid: Local Whisper Large-v3 + Gemini Audio/Keyframe Verify (Best Accuracy)",
-                        "Hybrid Fast: Local Whisper Large-v3-Turbo + Gemini Verify",
                         "Offline Whisper Large-v3 Only (Zero API)",
                         "Gemini Direct Audio (30s Chunks)",
-                        "Groq Whisper Large-v3 + Gemini Verify (Fast Cloud)",
                     ],
-                    value="Hybrid: Local Whisper Large-v3 + Gemini Audio/Keyframe Verify (Best Accuracy)",
+                    value="Groq Whisper Large-v3 + Gemini Verify (Fast Cloud — Default)",
                 )
 
         with gr.Accordion("⚙️ Advanced Options (Custom Vocabulary, Reference Audio, Style)", open=False):
@@ -1274,7 +1273,7 @@ with gr.Blocks(**_blocks_kw) as demo:
         with gr.Group(elem_classes=["studio-card"]):
             gr.Markdown("#### 🛠️ Pipeline Defaults (Auto-Saved)")
             with gr.Row():
-                set_whisper_dd = gr.Dropdown(label="Default Whisper Model", choices=["large-v3", "large-v3-turbo"], value=SETTINGS_MGR.get("whisper_model", "large-v3"))
+                set_whisper_dd = gr.Dropdown(label="Default Whisper Model (heavy only — light model removed)", choices=["large-v3"], value="large-v3")
                 set_chunk_sl = gr.Slider(label="Gemini Verify Chunk (sec)", minimum=15, maximum=45, step=5, value=int(SETTINGS_MGR.get("verify_chunk_sec", 25)))
                 set_kf_sl = gr.Slider(label="Video Keyframes per Chunk", minimum=0, maximum=4, step=1, value=int(SETTINGS_MGR.get("keyframe_count", 2)))
             with gr.Row():
@@ -1418,7 +1417,7 @@ with gr.Blocks(**_blocks_kw) as demo:
             # Layer 1 ASR
             notes = [f"🎤 **Voice:** {v_note}"]
             if "Hybrid" in asr_mode:
-                w_size = "large-v3-turbo" if "Turbo" in asr_mode else "large-v3"
+                w_size = "large-v3"
                 yield _stay_update(f"⏳ **[3/5]** Running local **faster-whisper `{w_size}`** (PyAV-safe numpy mode)...")
                 progress(0.22, desc=f"Running local faster-whisper {w_size}...")
                 segs, w_msg = transcribe_offline_whisper(wav_path, model_size=w_size, source_lang=src_lang, custom_vocab=vocab_list)
@@ -1443,10 +1442,26 @@ with gr.Blocks(**_blocks_kw) as demo:
                 segs, w_msg = transcribe_offline_whisper(wav_path, model_size="large-v3", source_lang=src_lang, custom_vocab=vocab_list)
                 notes.append(w_msg)
             elif "Groq" in asr_mode:
-                yield _stay_update("⏳ **[3/5]** Running **Groq Whisper (`whisper-large-v3`)**...")
-                progress(0.25, desc="Calling Groq Whisper...")
-                segs, g_msg = transcribe_groq_whisper_backup(wav_path, src_lang, vocab_list, SETTINGS_MGR.get("groq_api_key", "") or DEFAULT_GROQ_API_KEY)
-                notes.append(g_msg)
+                segs = None
+                _groq_key = (SETTINGS_MGR.get("groq_api_key", "") or DEFAULT_GROQ_API_KEY or "").strip()
+                if _groq_key:
+                    yield _stay_update("⏳ **[3/5]** Running **Groq Whisper (`whisper-large-v3`)**...")
+                    progress(0.25, desc="Calling Groq Whisper...")
+                    try:
+                        segs, g_msg = transcribe_groq_whisper_backup(wav_path, src_lang, vocab_list, _groq_key)
+                        notes.append(g_msg)
+                    except Exception as ge:
+                        notes.append(f"⚠️ Groq failed (`{str(ge)[:110]}`) → falling back to local Whisper **large-v3**.")
+                        segs = None
+                else:
+                    notes.append("⚠️ No Groq key found → using local Whisper **large-v3**.")
+
+                # AUTOMATIC FALLBACK: any Groq problem (key, quota, network) goes local, heavy model.
+                if not segs:
+                    yield _stay_update("⏳ **[3/5]** Local **faster-whisper `large-v3`** is taking over...")
+                    progress(0.30, desc="Running local faster-whisper large-v3 (fallback)...")
+                    segs, w_msg = transcribe_offline_whisper(wav_path, model_size="large-v3", source_lang=src_lang, custom_vocab=vocab_list)
+                    notes.append(w_msg)
                 if SETTINGS_MGR.get("gemini_api_key"):
                     yield _stay_update(f"⏳ **[3/5]** Groq done (`{len(segs)} lines`). Fixing spellings & tool names with **Gemini + keyframes**...")
                     try:
@@ -1601,12 +1616,53 @@ with gr.Blocks(**_blocks_kw) as demo:
 
 
     # Render Final Exports & Save as ZIP
-    def _do_render(src_media, src_wav, meta, segs, bg_v, autofit, norm_l, progress=gr.Progress()):
+    def _do_render(src_media, src_wav, meta, segs, bg_v, autofit, norm_l, tgt_lang, progress=gr.Progress()):
         if not segs:
             raise gr.Error("Nothing to export yet!")
-        progress(0.25, desc="Mixing master timeline with smart gap-stealing...")
-        res = render_final_exports(src_media, src_wav, meta, segs, bg_volume_pct=bg_v, auto_fit_overlap=autofit, normalize_lufs=norm_l)
+
+        def _render_once():
+            progress(0.25, desc="Mixing master timeline with smart gap-stealing...")
+            return render_final_exports(src_media, src_wav, meta, segs, bg_volume_pct=bg_v, auto_fit_overlap=autofit, normalize_lufs=norm_l)
+
+        res = _render_once()
         msg = "✅ Exported **Lossless MP4**, **48kHz WAV**, **320k MP3**, and **SRT**!"
+
+        # ======================================================
+        # FINAL DOUBLE CHECK — Whisper listens, Gemini reviews, one repair pass
+        # ======================================================
+        checks = []
+        try:
+            progress(0.80, desc="Final check 1/2: listening to the dubbed mix with Whisper large-v3...")
+            audit = audit_final_render(res["wav"], segs, target_lang=tgt_lang)
+            checks.append("#### 🔍 Final check 1/2 — local Whisper large-v3 listens to the mix")
+            checks.append(audit["md"])
+
+            fixes = {int(f.get("id", 0) or 0): float(f.get("new_start", 0.0)) for f in (audit.get("fixes") or [])}
+            if fixes:
+                changed = 0
+                for s in segs:
+                    sid = int(s.get("id", 0) or 0)
+                    if sid in fixes and abs(float(fixes[sid]) - float(s.get("start", 0.0))) > 0.05:
+                        s["start"] = round(fixes[sid], 3)
+                        changed += 1
+                if changed:
+                    progress(0.90, desc=f"Moving {changed} shifted line(s) and rendering again...")
+                    res = _render_once()
+                    audit = audit_final_render(res["wav"], segs, target_lang=tgt_lang)
+                    checks.append(f"↪ Repaired **{changed}** shifted line(s), rendered again, then listened again.")
+                    checks.append("#### 🔍 Final check 2/2 — Whisper re-check after repair")
+                    checks.append(audit["md"])
+            else:
+                checks.append("✅ No timing repair was needed.")
+
+            if (SETTINGS_MGR.get("gemini_api_key") or GEMINI_MGR.api_key) and audit.get("items"):
+                progress(0.96, desc="Gemini final review of the timing report...")
+                _ok_g, g_md = GEMINI_MGR.review_dub_timing(audit.get("items") or [], target_lang=tgt_lang)
+                checks.append("#### 🧠 Gemini final review")
+                checks.append(g_md)
+        except Exception as _ce:
+            checks.append(f"⚠️ Final check could not finish: `{str(_ce)[:160]}`")
+
         # SPEED FIX: also put the files in a flat folder under /kaggle/working.
         # The notebook Output tab then serves them at full Kaggle speed, not through the slow share link.
         try:
@@ -1620,9 +1676,15 @@ with gr.Blocks(**_blocks_kw) as demo:
                     "Downloading there is much faster than on this page.")
         except Exception as _cperr:
             msg += f"\n\n⚠️ Could not copy to the Output folder: {str(_cperr)[:90]}"
-        return msg, res["mp4"], res["wav"], res["mp3"], res["srt"]
 
-    btn_render_exports.click(_do_render, inputs=[st_source_media, st_source_wav, st_media_meta, st_segments, bg_vol_sl, autofit_chk, lufs_chk], outputs=[export_status, out_mp4_file, out_wav_file, out_mp3_file, out_srt_file])
+        msg += "\n\n" + "\n".join(checks)
+        return msg, res["mp4"], res["wav"], res["mp3"], res["srt"], segs
+
+    btn_render_exports.click(
+        _do_render,
+        inputs=[st_source_media, st_source_wav, st_media_meta, st_segments, bg_vol_sl, autofit_chk, lufs_chk, tgt_lang_dd],
+        outputs=[export_status, out_mp4_file, out_wav_file, out_mp3_file, out_srt_file, st_segments],
+    )
 
     def _do_zip(src_media, segs, p_name, progress=gr.Progress()):
         if not segs:

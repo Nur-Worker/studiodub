@@ -28,10 +28,12 @@ Locally on a machine with a GPU it works the same way.
 
 ## Keys — never in this repo
 
-No API key is stored here. The app reads them in this order:
+No API key is stored here. The Kaggle notebook sets `GEMINI_API_KEY` and
+`GROQ_API_KEY` as environment variables before it starts `main.py`. The app reads
+them in this order:
 
 1. Kaggle Secrets: `GEMINI_API_KEY`, `GROQ_API_KEY`, `HF_TOKEN`
-2. Environment variables with the same names
+2. Environment variables with the same names (this is what the notebook uses)
 3. The Settings page inside the app (saved to `/kaggle/working/studiodub/settings.json`)
 
 Keep the repo **public** if you have no wish for tokens. If the repo is private,
@@ -42,6 +44,24 @@ add a `GITHUB_TOKEN` secret in Kaggle (a GitHub token with read access).
 1. Edit a file here (or ask for the change).
 2. Commit and push.
 3. In Kaggle, run the notebook again. It clones the newest version.
+
+## Speech engine order
+
+1. **Groq Whisper `large-v3`** (default, fast cloud).
+2. If Groq fails for any reason, **local faster-whisper `large-v3`** takes over.
+3. Optional Gemini audio + keyframe check after that.
+
+The light `large-v3-turbo` model is removed on purpose. Only the heavy model is used.
+Speech detection runs with a lower voice gate and longer padding, so soft speech in
+laptop/phone recordings is kept.
+
+## Final double check
+
+After **Render Final Video**:
+
+1. Local Whisper `large-v3` listens to the dubbed mix and compares each line with its time slot.
+2. Lines that start too far from their slot are moved once and the video is rendered again.
+3. Whisper listens again, then Gemini reviews the timing report.
 
 ## Note about the `# Namespace bridge` blocks
 
